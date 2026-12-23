@@ -1,0 +1,101 @@
+# Themarr's CI on Forgejo Actions (home-server board T-363, the CI plan's phase 3a): the
+# suites of scripts/test.sh and scripts/test-ts.sh, each as one build on theta's agents
+# BuildKit (.forgejo/bin/ci-build, label rust): the job image has no Go, and npm packages
+# need the network.
+#   go   gofmt, go vet, go test -race, in the pinned golang image (cgo for -race)
+#   ts   npm ci, the type check and the node tests of every package, in the pinned Node image
+# Each suite runs through .forgejo/bin/ci-cache: a suite that passed on the same inputs
+# (its files, the job image and CI_CACHE_EXTRA, the suite's own image) is skipped
+# ("cached pass <key12>"). plan.yml, ci-cache and ci-build are copies of home-server's
+# stacks/ci/templates (stacks/ci/bin/ci-templates-sync --build writes them, and `--check`
+# tests them): change them there, never here.
+on:
+  push:
+    branches: ['main', 'T-*', 'BUG-*', 'f-*']
+  pull_request:
+  # A run by hand (Actions > this workflow > Run workflow): every suite runs (plan.yml);
+  # `full` also turns the result cache off, so no suite is a "cached pass" (BUG-128).
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Full run: no cached pass (CI_CACHE=off)"
+        type: boolean
+        default: false
+
+# A new push to the same branch cancels the older run: only the newest commit counts.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # .forgejo/bin/ci-cache reads it: off runs every suite and writes no stamp. format() makes
+  # the input a string whether Forgejo gives it as "true" or true.
+  CI_CACHE: ${{ format('{0}', github.event.inputs.full) == 'true' && 'off' || 'on' }}
+  # Go 1.27.1 (scripts/test.sh uses the alpine build of the same version; this one has gcc).
+  GO_IMAGE: registry:5443/docker.io/library/golang:1.27.1-bookworm@sha256:8d48e12ec56735e9358640898b9d9b9fcca110612ed8a5567438c0a1baa24e66
+  # Node 24 (scripts/test-ts.sh: node:24.22.1-bookworm-slim; the registry's pinned 24.22.3).
+  NODE_IMAGE: registry:5443/docker.io/library/node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+
+jobs:
+  plan:
+    uses: ./.forgejo/workflows/plan.yml
+    with:
+      suites: |
+        go: *.go go.mod go.sum internal/* cmd/* .forgejo/*
+        ts: packages/* package.json package-lock.json tsconfig*.json .forgejo/*
+
+  go:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'go')
+    runs-on: rust
+    timeout-minutes: 45
+    steps:
+      - name: Check out (plain git, the job token)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          URL="${CI_FORGEJO_URL:-$SERVER}/$REPO.git"
+          git init -q . && git remote add origin "$URL"
+          git -c http.extraHeader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch -q --depth 1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: gofmt, go vet, go test -race (ci-build, the golang image)
+        shell: bash
+        env:
+          CI_CACHE_EXTRA: ${{ env.GO_IMAGE }}
+        run: |
+          .forgejo/bin/ci-cache run go '*.go' go.mod go.sum 'internal/*' 'cmd/*' '.forgejo/bin/*' -- \
+            .forgejo/bin/ci-build --project themarr --image "$GO_IMAGE" --cache /go/pkg/mod --cache /root/.cache/go-build --name "go vet, go test" . -- \
+            'export CGO_ENABLED=1 GOFLAGS=-mod=mod; u=$(gofmt -l .) && if [ -n "$u" ]; then echo "gofmt needed:"; echo "$u"; exit 1; fi; go vet ./... && go test -race -count=1 ./...'
+
+  ts:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'ts')
+    runs-on: rust
+    timeout-minutes: 45
+    steps:
+      - name: Check out (plain git, the job token)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          URL="${CI_FORGEJO_URL:-$SERVER}/$REPO.git"
+          git init -q . && git remote add origin "$URL"
+          git -c http.extraHeader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch -q --depth 1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: npm ci, type check, node tests (ci-build, the Node image)
+        shell: bash
+        env:
+          CI_CACHE_EXTRA: ${{ env.NODE_IMAGE }}
+        run: |
+          .forgejo/bin/ci-cache run ts 'packages/*' package.json package-lock.json 'tsconfig*.json' '.forgejo/bin/*' -- \
+            .forgejo/bin/ci-build --project themarr --image "$NODE_IMAGE" --cache /root/.npm --name "npm typecheck, test" . -- \
+            'export npm_config_update_notifier=false; npm ci --no-audit --no-fund && npm run typecheck && npm test'
